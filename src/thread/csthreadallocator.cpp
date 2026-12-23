@@ -1,58 +1,31 @@
 // Copyright 2025 souleid
 #include "src/thread/csthreadallocator.h"
 
-#include <atomic>
-#include <memory>
-#include <new>
 #include <thread>
-#include <utility>
 
 #include "src/memory/csnewdelete.h"
 
 namespace cornerstone {
 namespace {
-ThreadHandle StdCreate(const ThreadDesc& /*desc*/) {
-  return CSNew<ThreadInfo>();
-}
-
-bool StdRun(ThreadInfo* h, ThreadFunc work) {
-  if (!h || !work) return false;
-
-  if (h->started.load() || h->pre_canceled.load()) return false;
-
+// std::thread ignores the name and stack size in ThreadDesc.
+void* StdStart(const ThreadDesc& /*desc*/, ThreadEntry entry, void* arg) {
+  if (!entry) return nullptr;
   try {
-    h->th.reset(CSNew<std::thread>(std::move(work)));
+    return CSNew<std::thread>(entry, arg);
   }
   catch (...) {
-    h->th.reset();
-    return false;
+    return nullptr;
   }
-  h->started.store(true);
-  return true;
 }
 
-void StdCancel(ThreadInfo* h) {
-  if (!h) return;
+void StdJoin(void* handle) {
+  std::thread* th = static_cast<std::thread*>(handle);
+  if (!th) return;
 
-  if (!h->started.load()) h->pre_canceled.store(true);
-}
-
-void StdJoin(ThreadInfo* h) {
-  if (!h) return;
-
-  if (h->th && h->th->joinable()) {
-    h->th->join();
+  if (th->joinable()) {
+    th->join();
   }
-  h->started.store(false);
-}
-
-void StdDestroy(ThreadInfo* h) {
-  if (!h) return;
-
-  if (h->th && h->th->joinable()) {
-    h->th->join();
-  }
-  CSDelete(h);
+  CSDelete(th);
 }
 }  // namespace
 
@@ -62,48 +35,30 @@ CSThreadAllocator& CSThreadAllocator::Instance() noexcept {
 }
 
 CSThreadAllocator::CSThreadAllocator() noexcept {
-  create_fn_ = &StdCreate;
-  run_fn_ = &StdRun;
-  cancel_fn_ = &StdCancel;
+  start_fn_ = &StdStart;
   join_fn_ = &StdJoin;
-  destroy_fn_ = &StdDestroy;
 }
 
-bool CSThreadAllocator::SetAllocator(CreateFn create_fn,
-  RunFn run_fn,
-  CancelFn cancel_fn,
-  JoinFn join_fn,
-  DestroyFn destroy_fn) noexcept {
-  if (inited_) return false;
+bool CSThreadAllocator::SetAllocator(StartFn start_fn,
+  JoinFn join_fn) noexcept {
+  start_fn = start_fn ? start_fn : &StdStart;
+  join_fn = join_fn ? join_fn : &StdJoin;
 
-  create_fn_ = create_fn ? create_fn : &StdCreate;
-  run_fn_ = run_fn ? run_fn : &StdRun;
-  cancel_fn_ = cancel_fn ? cancel_fn : &StdCancel;
-  join_fn_ = join_fn ? join_fn : &StdJoin;
-  destroy_fn_ = destroy_fn ? destroy_fn : &StdDestroy;
-
+  if (inited_) {
+    return start_fn_ == start_fn && join_fn_ == join_fn;
+  }
+  start_fn_ = start_fn;
+  join_fn_ = join_fn;
   inited_ = true;
   return true;
 }
 
-ThreadHandle CSThreadAllocator::Create(const ThreadDesc& desc) const noexcept {
-  return create_fn_ ? create_fn_(desc) : nullptr;
-}
-
-bool CSThreadAllocator::Run(ThreadHandle handle,
-    ThreadFunc work) const noexcept {
-  return (run_fn_ && handle) ? run_fn_(handle, std::move(work)) : false;
-}
-
-void CSThreadAllocator::Cancel(ThreadHandle handle) const noexcept {
-  if (cancel_fn_ && handle) cancel_fn_(handle);
+ThreadHandle CSThreadAllocator::Start(const ThreadDesc& desc,
+    ThreadEntry entry, void* arg) const noexcept {
+  return start_fn_ ? start_fn_(desc, entry, arg) : nullptr;
 }
 
 void CSThreadAllocator::Join(ThreadHandle handle) const noexcept {
   if (join_fn_ && handle) join_fn_(handle);
-}
-
-void CSThreadAllocator::Destroy(ThreadHandle handle) const noexcept {
-  if (destroy_fn_ && handle) destroy_fn_(handle);
 }
 }  // namespace cornerstone

@@ -1,190 +1,218 @@
 // Copyright 2025 souleid
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
-using System.Threading;
 using UnityEngine;
-using CornerstoneNative;
+using Cornerstone.Native;
 
 namespace Cornerstone.Unity
 {
+  // Same values as cornerstone::Result.
+  public enum CornerstoneResult
+  {
+    Ok = 0,
+    Cancelled = 1,
+    NotInitialized = 2,
+    AlreadyInitialized = 3,
+    InvalidArgument = 4,
+    EnqueueFailed = 5,
+    NotFound = 6,
+    GenericError = 100,
+    FileError = 101,
+    NetworkError = 102,
+  }
+
+  // Layer2 for Unity. Owns the SDK lifetime and pumps the Layer1 callback
+  // queue from Update(), so every callback below runs on the main thread and
+  // may touch Unity objects. Call the public methods from the main thread.
+  [DisallowMultipleComponent]
   public sealed class CornerstoneComponent : MonoBehaviour
   {
-    [Header("Native worker threads (0 = core default)")]
-    [SerializeField] private uint numThreads = 0;
+    [SerializeField, Tooltip("Native worker threads")]
+    private uint workerCount = 2;
 
-    private IntPtr _handle = IntPtr.Zero;
+    public static CornerstoneComponent Instance { get; private set; }
 
-    private SynchronizationContext _ctx;
+    private sealed class Pending
+    {
+      public Action<ulong, float> OnProgress;
+      public Action<ulong, CornerstoneResult> OnComplete;
+      public Func<CornerstoneResult> Work;  // runs on a worker thread
+      public GCHandle Handle;               // only for Work
 
-    private static CS.CSWorker s_workerTrampoline;
-    private static CS.CSResultCallback s_doneTrampoline;
+      public void Release()
+      {
+        if (Handle.IsAllocated) Handle.Free();
+      }
+    }
+
+    // Requests are looked up by id. Native code holds no reference to a
+    // managed object, except the GCHandle of a running Work, which is freed
+    // only after the native side is done with it.
+    private readonly Dictionary<ulong, Pending> _pending =
+      new Dictionary<ulong, Pending>();
+
+    // Kept in static fields so the GC never collects a delegate that native
+    // code still holds a pointer to.
+    private static readonly CS.ProgressCallback s_progress = OnNativeProgress;
+    private static readonly CS.CompleteCallback s_complete = OnNativeComplete;
+    private static readonly CS.WorkFunction s_work = OnNativeWork;
+
+    private bool _running;
 
     private void Awake()
     {
-      _ctx = SynchronizationContext.Current;
-
-      var err = CS.CSCreate(numThreads, out _handle);
-      if (err != CS.CS_OK || _handle == IntPtr.Zero)
+      if (Instance != null && Instance != this)
       {
-        Debug.LogError($"CSCreate failed ({err}): {CS.GetLastErrorString()}");
-        _handle = IntPtr.Zero;
+        Destroy(gameObject);
+        return;
       }
+      Instance = this;
+      DontDestroyOnLoad(gameObject);
 
-      if (s_workerTrampoline == null) s_workerTrampoline = WorkerThunk;
-      if (s_doneTrampoline == null) s_doneTrampoline = DoneThunk;
+      var r = (CornerstoneResult)CS.CSInitialize(workerCount);
+      if (r == CornerstoneResult.AlreadyInitialized)
+      {
+        // Left over from an earlier play session (Editor without a domain
+        // reload keeps the native plugin loaded).
+        CS.CSShutdown();
+        r = (CornerstoneResult)CS.CSInitialize(workerCount);
+      }
+      _running = r == CornerstoneResult.Ok;
+      if (!_running)
+      {
+        Debug.LogError($"Cornerstone init failed: {CS.ResultToString((int)r)}");
+      }
+    }
+
+    private void Update()
+    {
+      if (_running) CS.CSRunCallbacks();
     }
 
     private void OnDestroy()
     {
-      if (_handle != IntPtr.Zero)
-      {
-        CS.CSDestory(_handle);
-        _handle = IntPtr.Zero;
-      }
+      if (Instance != this) return;
+      ShutdownSdk();
+      Instance = null;
     }
 
-    // ---------- Public API ----------
-
-    /// <summary>
-    /// Enqueue a unit of work. The 'worker' runs on a pool thread.
-    /// 'onDone' is invoked on Unity main thread with (id, err).
-    /// Returns submitted task id, or 0 on failure.
-    /// </summary>
-    public ulong Request(Action worker, Action<ulong, int> onDone)
+    private void ShutdownSdk()
     {
-      if (_handle == IntPtr.Zero)
+      if (!_running) return;
+      _running = false;
+      CS.CSShutdown();  // joins workers, so no Work is still running
+      foreach (var p in _pending.Values) p.Release();
+      _pending.Clear();
+    }
+
+    // ---------- Public API (main thread) ----------
+
+    // Returns the task id, or 0 if the request was rejected.
+    public ulong Download(string url, string savePath,
+                          Action<ulong, float> onProgress,
+                          Action<ulong, CornerstoneResult> onComplete)
+    {
+      if (!_running) return 0;
+      var r = (CornerstoneResult)CS.CSRequestDownload(
+        CS.Utf8(url), CS.Utf8(savePath),
+        onProgress != null ? s_progress : null, s_complete,
+        IntPtr.Zero, out var id);
+      if (r != CornerstoneResult.Ok)
       {
-        Debug.LogError("CornerstoneComponent not initialized.");
+        Debug.LogError($"Cornerstone download rejected: {CS.ResultToString((int)r)}");
         return 0;
       }
-      if (worker == null || onDone == null)
+      // Safe to register after the call: callbacks only arrive in Update().
+      _pending.Add(id, new Pending
       {
-        Debug.LogError("worker/onDone must not be null.");
-        return 0;
-      }
-
-      // Pack worker action for the native worker trampoline.
-      var workHandle = GCHandle.Alloc(worker, GCHandleType.Normal);
-
-      // Pack callback ctx for the native completion trampoline.
-      var cbCtx = new CallbackCtx { self = this, onDone = onDone };
-      var cbHandle = GCHandle.Alloc(cbCtx, GCHandleType.Normal);
-
-      ulong id;
-      var err = CS.CSRequest(
-        _handle,
-        s_workerTrampoline,
-        GCHandle.ToIntPtr(workHandle),
-        s_doneTrampoline,
-        GCHandle.ToIntPtr(cbHandle),
-        out id
-      );
-
-      if (err != CS.CS_OK)
-      {
-        Debug.LogError($"CSRequest failed ({err}): {CS.GetLastErrorString()}");
-        // Avoid leaks on failure.
-        if (workHandle.IsAllocated) workHandle.Free();
-        if (cbHandle.IsAllocated) cbHandle.Free();
-        return 0;
-      }
-
+        OnProgress = onProgress,
+        OnComplete = onComplete,
+      });
       return id;
     }
 
-    /// <summary>
-    /// Cancel a single task by id.
-    /// </summary>
-    public void Cancel(ulong id)
+    // Runs work on a native worker thread (no Unity API in there), then
+    // reports its result on the main thread.
+    public ulong Run(Func<CornerstoneResult> work,
+                     Action<ulong, CornerstoneResult> onComplete)
     {
-      if (_handle == IntPtr.Zero) return;
-      var e = CS.CSCancel(_handle, id);
-      if (e != CS.CS_OK)
+      if (work == null) throw new ArgumentNullException(nameof(work));
+      if (!_running) return 0;
+
+      var p = new Pending { Work = work, OnComplete = onComplete };
+      p.Handle = GCHandle.Alloc(p);
+      var r = (CornerstoneResult)CS.CSRequestWork(
+        s_work, s_complete, GCHandle.ToIntPtr(p.Handle), out var id);
+      if (r != CornerstoneResult.Ok)
       {
-        Debug.LogError($"CSCancel failed ({e}): {CS.GetLastErrorString()}");
+        p.Release();
+        Debug.LogError($"Cornerstone work rejected: {CS.ResultToString((int)r)}");
+        return 0;
       }
+      _pending.Add(id, p);
+      return id;
     }
 
-    /// <summary>
-    /// Cancel all queued tasks.
-    /// </summary>
+    public CornerstoneResult Cancel(ulong id)
+    {
+      return _running ? (CornerstoneResult)CS.CSCancel(id)
+                      : CornerstoneResult.NotInitialized;
+    }
+
     public void CancelAll()
     {
-      if (_handle == IntPtr.Zero) return;
-      var e = CS.CSCancelAll(_handle);
-      if (e != CS.CS_OK)
-      {
-        Debug.LogError($"CSCancelAll failed ({e}): {CS.GetLastErrorString()}");
-      }
+      if (_running) CS.CSCancelAll();
     }
 
-    // ---------- Trampolines (called from native worker threads) ----------
+    // ---------- Native callbacks ----------
+    // Progress and completion run inside CSRunCallbacks(), i.e. in Update().
+    // Exceptions must not escape into native code.
 
-    private sealed class CallbackCtx
+    [AOT.MonoPInvokeCallback(typeof(CS.ProgressCallback))]
+    private static void OnNativeProgress(ulong id, double progress,
+                                         IntPtr user)
     {
-      public CornerstoneComponent self;
-      public Action<ulong, int> onDone;
-    }
-
-    // Runs on a native pool thread. No Unity API allowed here.
-    [AOT.MonoPInvokeCallback(typeof(CS.CSWorker))]
-    private static void WorkerThunk(IntPtr workArg)
-    {
-      var h = GCHandle.FromIntPtr(workArg);
+      var self = Instance;
+      if (self == null || !self._pending.TryGetValue(id, out var p)) return;
       try
       {
-        var action = (Action)h.Target;
-        action?.Invoke();
+        p.OnProgress?.Invoke(id, (float)progress);
       }
-      finally
+      catch (Exception e)
       {
-        // Release worker payload.
-        if (h.IsAllocated) h.Free();
+        Debug.LogException(e);
       }
     }
 
-    // Runs on a native pool thread. Hop to main thread before touching Unity.
-    [AOT.MonoPInvokeCallback(typeof(CS.CSResultCallback))]
-    private static void DoneThunk(ulong id, int err, IntPtr user)
+    [AOT.MonoPInvokeCallback(typeof(CS.CompleteCallback))]
+    private static void OnNativeComplete(ulong id, int result, IntPtr user)
     {
-      var h = GCHandle.FromIntPtr(user);
-      CallbackCtx ctxObj = null;
+      var self = Instance;
+      if (self == null || !self._pending.TryGetValue(id, out var p)) return;
+      self._pending.Remove(id);
+      p.Release();
       try
       {
-        ctxObj = (CallbackCtx)h.Target;
+        p.OnComplete?.Invoke(id, (CornerstoneResult)result);
       }
-      finally
+      catch (Exception e)
       {
-        // Release callback payload.
-        if (h.IsAllocated) h.Free();
+        Debug.LogException(e);
       }
+    }
 
-      if (ctxObj == null || ctxObj.self == null)
-        return;
-
-      var self = ctxObj.self;
-      var cb = ctxObj.onDone;
-
-      // Cache refs for the post closure.
-      void InvokeOnMain()
+    [AOT.MonoPInvokeCallback(typeof(CS.WorkFunction))]
+    private static int OnNativeWork(IntPtr user)
+    {
+      try
       {
-        try { cb?.Invoke(id, err); }
-        catch (Exception ex)
-        {
-          Debug.LogException(ex);
-        }
+        var p = (Pending)GCHandle.FromIntPtr(user).Target;
+        return (int)p.Work();
       }
-
-      var sc = self._ctx;
-      if (sc != null)
+      catch (Exception)
       {
-        sc.Post(_ => InvokeOnMain(), null);
-      }
-      else
-      {
-        // Fallback if context is missing (very early lifecycle).
-        // Avoid heavy Unity API here.
-        InvokeOnMain();
+        return (int)CornerstoneResult.GenericError;
       }
     }
   }

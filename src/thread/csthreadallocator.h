@@ -2,67 +2,36 @@
 #ifndef SRC_THREAD_CSTHREADALLOCATOR_H_
 #define SRC_THREAD_CSTHREADALLOCATOR_H_
 
-#include <atomic>
-#include <cstdint>
-#include <functional>
-#include <memory>
-#include <thread>
-#include <utility>
-
-#include "src/memory/memoryutils.h"
-
-struct ThreadInfo {
-  cornerstone::UniquePtr<std::thread> th;
-  std::atomic<bool> started{ false };
-  std::atomic<bool> pre_canceled{ false };
-};
-
-typedef ThreadInfo* ThreadHandle;
+#include "src/cornerstonesdkcore.h"
 
 namespace cornerstone {
-struct ThreadDesc {
-  const char* name = nullptr;
-  std::uint32_t stack_size = 0;
-  int priority = 0;
-  std::uint64_t affinity_mask = 0ULL;
-};
 
-using ThreadFunc = std::function<void()>;
+// Opaque to the core; the host thread hooks decide what it points to.
+using ThreadHandle = void*;
 
 class CSThreadAllocator {
  public:
-  using CreateFn = ThreadHandle (*)(const ThreadDesc& desc);
-  using RunFn = bool (*)(ThreadHandle, ThreadFunc work);
-  using CancelFn = void (*)(ThreadHandle);
-  using JoinFn = void (*)(ThreadHandle);
-  using DestroyFn = void (*)(ThreadHandle);
+  using StartFn = void* (*)(const ThreadDesc& desc, ThreadEntry entry,
+                            void* arg);
+  using JoinFn = void (*)(void* thread);
 
   static CSThreadAllocator& Instance() noexcept;
 
-  bool SetAllocator(CreateFn create_fn,
-    RunFn run_fn,
-    CancelFn cancel_fn,
-    JoinFn join_fn,
-    DestroyFn destroy_fn) noexcept;
+  // Fixed once per process, like the memory hooks. Null fields fall back to
+  // std::thread. Re-installing the same hooks succeeds.
+  bool SetAllocator(StartFn start_fn, JoinFn join_fn) noexcept;
 
-  ThreadHandle Create(const ThreadDesc& desc) const noexcept;
-  bool Run(ThreadHandle handle, ThreadFunc work) const noexcept;
-  void Cancel(ThreadHandle handle) const noexcept;
+  ThreadHandle Start(const ThreadDesc& desc, ThreadEntry entry,
+                     void* arg) const noexcept;
   void Join(ThreadHandle handle) const noexcept;
-  void Destroy(ThreadHandle handle) const noexcept;
-
-  bool inited() const noexcept { return inited_; }
 
  private:
   CSThreadAllocator() noexcept;
   CSThreadAllocator(const CSThreadAllocator&) = delete;
   CSThreadAllocator& operator=(const CSThreadAllocator&) = delete;
 
-  CreateFn create_fn_ = nullptr;
-  RunFn run_fn_ = nullptr;
-  CancelFn cancel_fn_ = nullptr;
+  StartFn start_fn_ = nullptr;
   JoinFn join_fn_ = nullptr;
-  DestroyFn destroy_fn_ = nullptr;
 
   bool inited_ = false;
 };

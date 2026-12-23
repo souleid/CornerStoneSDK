@@ -1,67 +1,76 @@
 // Copyright 2025 souleid
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace Cornerstone.Native
 {
+  // P/Invoke surface of unity/cornerstone_c_api.h.
   internal static class CS
   {
-    private const string Dll =
-#if UNITY_IOS
-      "__Internal"
+#if UNITY_IOS && !UNITY_EDITOR
+    private const string Dll = "__Internal";
 #else
-      "CornerStoneSDK"
- /*
-#elif UNITY_EDITOR_WIN || UNITY_STANDALONE_WIN
-      "CornerStoneSDK"
-#elif UNITY_STANDALONE_OSX
-      "CornerStoneSDK"
-  #elif UNITY_ANDROID
-      "CornerStoneSDK"
-*/
+    private const string Dll = "CornerStoneSDK";
 #endif
-    public const int CS_OK = 0;
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    public delegate void CSWorker(IntPtr workArg);
+    public delegate void ProgressCallback(ulong id, double progress,
+                                          IntPtr user);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
-    public delegate void CSResultCallback(ulong id, int err, IntPtr user);
+    public delegate void CompleteCallback(ulong id, int result, IntPtr user);
+
+    // Runs on a native worker thread.
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    public delegate int WorkFunction(IntPtr user);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int CSInitialize(uint workerCount);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void CSShutdown();
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int CSIsInitialized();
+
+    // Strings go over as null-terminated UTF-8 bytes. The default string
+    // marshaling uses the ANSI code page on Windows and breaks non-ASCII
+    // paths. The SDK copies them before the call returns.
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int CSRequestDownload(byte[] url, byte[] savePath,
+                                               ProgressCallback onProgress,
+                                               CompleteCallback onComplete,
+                                               IntPtr user, out ulong id);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int CSRequestWork(WorkFunction work,
+                                           CompleteCallback onComplete,
+                                           IntPtr user, out ulong id);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern int CSCancel(ulong id);
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern void CSCancelAll();
+
+    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+    public static extern uint CSRunCallbacks();
 
     [DllImport(Dll, CallingConvention = CallingConvention.Cdecl,
-      EntryPoint = "CSCreate")]
-    public static extern int CSCreate(uint numThreads, out IntPtr handle);
+      EntryPoint = "CSResultToString")]
+    private static extern IntPtr CSResultToStringNative(int result);
 
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl,
-      EntryPoint = "CSDestory")]
-    public static extern int CSDestory(IntPtr handle);
-
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl,
-      EntryPoint = "CSRequest")]
-    public static extern int CSRequest(
-      IntPtr handle,
-      CSWorker work,
-      IntPtr workArg,
-      CSResultCallback cb,
-      IntPtr cbArg,
-      out ulong outId
-    );
-
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl,
-      EntryPoint = "CSCancel")]
-    public static extern int CSCancel(IntPtr handle, ulong id);
-
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl,
-      EntryPoint = "CSCancelAll")]
-    public static extern int CSCancelAll(IntPtr handle);
-
-    [DllImport(Dll, CallingConvention = CallingConvention.Cdecl,
-      EntryPoint = "CSLastError")]
-    public static extern IntPtr CSLastError();
-
-    public static string GetLastErrorString()
+    public static byte[] Utf8(string s)
     {
-      var p = CSLastError();
+      var bytes = Encoding.UTF8.GetBytes(s ?? string.Empty);
+      Array.Resize(ref bytes, bytes.Length + 1);  // null terminator
+      return bytes;
+    }
+
+    public static string ResultToString(int result)
+    {
+      var p = CSResultToStringNative(result);
       return p == IntPtr.Zero ? string.Empty : Marshal.PtrToStringAnsi(p);
     }
   }

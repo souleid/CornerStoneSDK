@@ -24,6 +24,9 @@ portfolio*
 # Mono auto generated files
 mono_crash.*
 
+# CMake build tree (root CMakeLists.txt)
+/build/
+
 # Build results
 [Dd]ebug/
 [Dd]ebugPublic/

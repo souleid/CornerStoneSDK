@@ -2,46 +2,86 @@
 #ifndef SRC_TASK_TASKMANAGER_H_
 #define SRC_TASK_TASKMANAGER_H_
 
+#include <atomic>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
+#include "src/cornerstonesdkcore.h"
 #include "src/memory/memoryutils.h"
 #include "src/task/task.h"
 #include "src/thread/managedthreadpool.h"
 
 namespace cornerstone {
+
+// Tracks every accepted task until its completion callback has been
+// delivered. Worker threads only record events here; callbacks run later,
+// inside RunCallbacks(), on whatever thread the host pumps from.
 class TaskManager {
  public:
   explicit TaskManager(ManagedThreadPool* pool);
   ~TaskManager() = default;
 
-  template <typename T, typename ResultHandler>
-  uint64_t RequestTask(UniquePtr<T> task,
-    ResultHandler&& result_handler) {
-    if (!task) return 0;
-    const uint64_t task_id = task->GetTaskId();
+  // Starts accepting tasks (after the pool started).
+  void Open();
 
-    std::shared_ptr<T> shared_task(std::move(task));
+  // Stops accepting tasks and events, and asks running tasks to stop.
+  // Call before the pool joins its workers.
+  void BeginShutdown();
 
-    auto worker_func = [shared_task]() -> int {
-      return shared_task->Run();
-    };
+  // Drops all records and undelivered callbacks. Call after the pool joined.
+  void Clear();
 
-    auto handler_func = [task_id,
-      handler = std::move(result_handler)](int result_code) {
-      handler(task_id, result_code);
-      };
+  Result Submit(std::shared_ptr<Task> task, ProgressCallback on_progress,
+                CompleteCallback on_complete, void* user);
 
-    return thread_pool_->EnqueueWithResult(std::move(worker_func),
-      std::move(handler_func));
-  }
+  // Worker side. Keeps only the latest value per task and skips changes
+  // smaller than 1%, so a fast download cannot flood the host thread.
+  void ReportProgress(TaskId id, double progress);
 
-  void CancelById(uint64_t id);
+  Result Cancel(TaskId id);
   void CancelAll();
 
+  std::size_t RunCallbacks();
+
  private:
-    ManagedThreadPool* thread_pool_;
+  struct Record {
+    std::shared_ptr<Task> task;
+    ProgressCallback on_progress = nullptr;
+    CompleteCallback on_complete = nullptr;
+    void* user = nullptr;
+    double progress = -1.0;
+    bool progress_pending = false;
+    bool finished = false;  // completion queued, not delivered yet
+  };
+
+  struct Completion {
+    TaskId id;
+    Result result;
+  };
+
+  void OnFinished(TaskId id, Result result);
+
+  // Caller holds mu_.
+  void QueueCompletion(TaskId id, Record* record, Result result);
+
+  using RecordMap = std::unordered_map<
+    TaskId, Record, std::hash<TaskId>, std::equal_to<TaskId>,
+    StlAllocator<std::pair<const TaskId, Record>>>;
+
+  ManagedThreadPool* thread_pool_;
+
+  std::mutex mu_;
+  std::atomic<bool> accepting_{ false };
+  std::atomic<bool> pumping_{ false };
+  RecordMap records_;
+  std::vector<TaskId, StlAllocator<TaskId>> progress_order_;
+  std::deque<Completion, StlAllocator<Completion>> completions_;
 };
 }  // namespace cornerstone
 

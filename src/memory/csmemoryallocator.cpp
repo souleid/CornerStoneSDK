@@ -35,8 +35,16 @@ CSMemoryAllocator& CSMemoryAllocator::Instance() noexcept {
 
 bool CSMemoryAllocator::SetAllocator(MallocFn malloc_fn,
     ReallocFn realloc_fn, FreeFn free_fn) noexcept {
+  malloc_fn = malloc_fn ? malloc_fn : &StdMalloc;
+  realloc_fn = realloc_fn ? realloc_fn : &StdRealloc;
+  free_fn = free_fn ? free_fn : &StdFree;
+
+  // Swapping allocators after the SDK has allocated would free memory with
+  // the wrong heap, so the hooks are fixed once per process. Re-installing
+  // the same hooks (e.g. Initialize after Shutdown) is fine.
   if (inited_) {
-    return false;
+    return malloc_fn_ == malloc_fn && realloc_fn_ == realloc_fn &&
+           free_fn_ == free_fn;
   }
   malloc_fn_ = malloc_fn;
   realloc_fn_ = realloc_fn;

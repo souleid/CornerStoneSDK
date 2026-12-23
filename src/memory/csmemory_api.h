@@ -6,24 +6,15 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/cornerstonesdkcore.h"
 #include "src/memory/csmemoryallocator.h"
 
 namespace cornerstone {
 namespace memory {
 
-using MallocFn = void* (*)(std::size_t, std::uint32_t);
-using ReallocFn = void* (*)(void*, std::size_t, std::uint32_t);
-using FreeFn = void (*)(void*);  // NOLINT
-
-struct MemoryAllocator {
-  MallocFn  malloc_fn = nullptr;
-  ReallocFn realloc_fn = nullptr;
-  FreeFn    free_fn = nullptr;
-};
-
-inline bool SetAllocator(const MemoryAllocator& a) noexcept {
+inline bool SetAllocator(const MemoryHooks& h) noexcept {
   return CSMemoryAllocator::Instance()
-    .SetAllocator(a.malloc_fn, a.realloc_fn, a.free_fn);
+    .SetAllocator(h.malloc_fn, h.realloc_fn, h.free_fn);
 }
 
 inline void* Malloc(std::size_t size, std::uint32_t align) noexcept {
