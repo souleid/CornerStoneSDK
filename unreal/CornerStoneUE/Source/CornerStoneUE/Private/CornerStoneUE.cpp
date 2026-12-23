@@ -1,206 +1,258 @@
-// Copyright Epic Games, Inc. All Rigts Reserved.
+// Copyright 2025 souleid
 
 #include "CornerStoneUE.h"
-#include "Misc/MessageDialog.h"
-#include "Modules/ModuleManager.h"
-#include "Interfaces/IPluginManager.h"
-#include "Misc/Paths.h"
+
+#include "HAL/FileManager.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/Runnable.h"
 #include "HAL/RunnableThread.h"
-#include "HAL/ThreadSafeCounter.h"
+#include "Misc/Paths.h"
 
-#define LOCTEXT_NAMESPACE "FCornerStoneUEModule"
+#include "src/cornerstonesdkcore.h"
 
-namespace {
-  static void* CSUEMalloc(std::size_t size,
-    std::uint32_t align) noexcept {
-    return FMemory::Malloc(static_cast<SIZE_T>(size),
-      static_cast<uint32>(align));
-  }
+DEFINE_LOG_CATEGORY_STATIC(LogCornerStone, Log, All);
 
-  static void* CSUERealloc(void* ptr,
-    std::size_t size,
-    std::uint32_t align) noexcept {
-    return FMemory::Realloc(ptr,
-      static_cast<SIZE_T>(size),
-      static_cast<uint32>(align));
-  }
+namespace
+{
+	// ---- Memory hooks: Layer1 allocates on the engine heap. -------------
 
-  static void CSUEFree(void* ptr) noexcept { FMemory::Free(ptr); }
+	void* CsMalloc(std::size_t Size, std::uint32_t Align)
+	{
+		return FMemory::Malloc(static_cast<SIZE_T>(Size), Align);
+	}
 
-  struct UEThreadInfo : ThreadInfo {
-    FRunnableThread* thread{ nullptr };
-    FRunnable* runnable{ nullptr };
-    std::atomic<bool> cancel{ false };
-  };
+	void* CsRealloc(void* Ptr, std::size_t Size, std::uint32_t Align)
+	{
+		return FMemory::Realloc(Ptr, static_cast<SIZE_T>(Size), Align);
+	}
 
-  class EntryRunnable final : public FRunnable {
-  public:
-    using Entry = cornerstone::ThreadEntry;
+	void CsFree(void* Ptr)
+	{
+		FMemory::Free(Ptr);
+	}
 
-    EntryRunnable(Entry e, void* a, std::atomic<bool>* c)
-      : entry_(e), arg_(a), cancel_(c) {
-    }
+	// ---- Thread hooks: Layer1 workers are engine threads. ----------------
 
-    virtual uint32 Run() override {
-      if (cancel_ && cancel_->load()) return 0u;
-      if (entry_) entry_(arg_);
-      return 0u;
-    }
+	class FCornerStoneRunnable final : public FRunnable
+	{
+	public:
+		FCornerStoneRunnable(cornerstone::ThreadEntry InEntry, void* InArg)
+			: Entry(InEntry), Arg(InArg)
+		{
+		}
 
-    virtual void Stop() override {
-      if (cancel_) cancel_->store(true);
-    }
+		virtual uint32 Run() override
+		{
+			Entry(Arg);
+			return 0;
+		}
 
-    virtual void Exit() override {
-      if (done_) done_->Trigger();
-    }
+	private:
+		cornerstone::ThreadEntry Entry;
+		void* Arg;
+	};
 
-  private:
-    Entry entry_{ nullptr };
-    void* arg_{ nullptr };
-    FEvent* done_{ nullptr };
-    std::atomic<bool>* cancel_{ nullptr };
-  };
+	struct FCornerStoneThread
+	{
+		TUniquePtr<FCornerStoneRunnable> Runnable;
+		// Declared last so it is destroyed first, while Runnable still lives.
+		TUniquePtr<FRunnableThread> Thread;
+	};
 
-  static ThreadHandle UECreate(const cornerstone::ThreadDesc& /*d*/) {
-    UEThreadInfo* h = new UEThreadInfo();
-    return h;
-  }
+	void* CsStartThread(const cornerstone::ThreadDesc& Desc,
+		cornerstone::ThreadEntry Entry, void* Arg)
+	{
+		TUniquePtr<FCornerStoneThread> Handle = MakeUnique<FCornerStoneThread>();
+		Handle->Runnable = MakeUnique<FCornerStoneRunnable>(Entry, Arg);
+		Handle->Thread.Reset(FRunnableThread::Create(Handle->Runnable.Get(),
+			Desc.name ? UTF8_TO_TCHAR(Desc.name) : TEXT("CornerStoneWorker"),
+			Desc.stack_size, TPri_Normal));
+		if (!Handle->Thread)
+		{
+			return nullptr;
+		}
+		return Handle.Release();
+	}
 
-  static bool UERun(ThreadHandle handle,
-    cornerstone::ThreadEntry entry,
-    void* arg) {
-    UEThreadInfo* h = static_cast<UEThreadInfo*>(handle);
-    if (!h || !entry) return false;
-    if (h->started.load() || h->pre_canceled.load()) return false;
+	void CsJoinThread(void* Thread)
+	{
+		TUniquePtr<FCornerStoneThread> Handle(static_cast<FCornerStoneThread*>(Thread));
+		if (Handle && Handle->Thread)
+		{
+			Handle->Thread->WaitForCompletion();
+		}
+	}
 
-    if (h->pre_canceled.load()) return false;
-
-    EntryRunnable* r = new EntryRunnable(entry, arg, &h->pre_canceled);
-    h->runnable = r;
- 
-    h->thread = FRunnableThread::Create(
-      r, TEXT("CornerStoneUEWorker"), 0, TPri_Normal);
-    if (!h->thread) {
-      delete r;
-      h->runnable = nullptr;
-      return false;
-    }
-    h->started.store(true);
-    return true;
-  }
-
-  static void UECancel(ThreadHandle handle) {
-    UEThreadInfo* h = static_cast<UEThreadInfo*>(handle);
-    if (!h) return;
-    if (!h->started.load()) {
-      h->pre_canceled.store(true);
-      return;
-    }
-    if (h->runnable) {
-      h->runnable->Stop();
-    }
-  }
-
-  static void UEJoin(ThreadHandle handle) {
-    UEThreadInfo* h = static_cast<UEThreadInfo*>(handle);
-    if (!h) return;
-    if (h->thread) {
-      h->thread->WaitForCompletion();
-    }
-    h->started.store(false);
-  }
-
-  static void UEDestroy(ThreadHandle handle) {
-    UEThreadInfo* h = static_cast<UEThreadInfo*>(handle);
-    if (!h) return;
-
-    if (h->thread) {
-      h->thread->WaitForCompletion();
-      delete h->thread;
-      h->thread = nullptr;
-    }
-    if (h->runnable) {
-      delete h->runnable;
-      h->runnable = nullptr;
-    }
-    delete h;
-  }
-}  // namespace
-
-FCornerStoneUEModule& FCornerStoneUEModule::Get() {
-	return FModuleManager::LoadModuleChecked<FCornerStoneUEModule>(
-		"CornerStoneUE");
+	ECornerStoneResult ToBlueprintResult(cornerstone::Result Result)
+	{
+		switch (Result)
+		{
+		case cornerstone::Result::kOk: return ECornerStoneResult::Ok;
+		case cornerstone::Result::kCancelled: return ECornerStoneResult::Cancelled;
+		case cornerstone::Result::kNotInitialized: return ECornerStoneResult::NotInitialized;
+		case cornerstone::Result::kInvalidArgument: return ECornerStoneResult::InvalidArgument;
+		case cornerstone::Result::kFileError: return ECornerStoneResult::FileError;
+		case cornerstone::Result::kNetworkError: return ECornerStoneResult::NetworkError;
+		default: return ECornerStoneResult::Failed;
+		}
+	}
 }
 
-bool FCornerStoneUEModule::IsAvailable() {
+// Layer1 callbacks. They run inside cornerstone::RunCallbacks(), which only
+// Tick() calls, so they are always on the game thread. `User` is the module,
+// which outlives the SDK session (ShutdownModule shuts Layer1 down first).
+struct FCornerStoneCallbacks
+{
+	static void Progress(cornerstone::TaskId TaskId, double Value, void* User)
+	{
+		static_cast<FCornerStoneUEModule*>(User)->HandleProgress(
+			TaskId, static_cast<float>(Value));
+	}
+
+	static void Complete(cornerstone::TaskId TaskId, cornerstone::Result Result, void* User)
+	{
+		static_cast<FCornerStoneUEModule*>(User)->HandleComplete(
+			TaskId, ToBlueprintResult(Result));
+	}
+};
+
+FCornerStoneUEModule& FCornerStoneUEModule::Get()
+{
+	return FModuleManager::LoadModuleChecked<FCornerStoneUEModule>("CornerStoneUE");
+}
+
+bool FCornerStoneUEModule::IsAvailable()
+{
 	return FModuleManager::Get().IsModuleLoaded("CornerStoneUE");
 }
 
 void FCornerStoneUEModule::StartupModule()
 {
-	// changed this default value;
-	Init(4);
+	if (!FPlatformProcess::SupportsMultithreading())
+	{
+		// The worker pool would never run (e.g. -nothreading).
+		UE_LOG(LogCornerStone, Warning, TEXT("CornerStone disabled: multithreading is not available."));
+		return;
+	}
 
-	// Get the base directory of this plugin
-	FString BaseDir = IPluginManager::Get().FindPlugin("CornerStoneUE")->GetBaseDir();
+	cornerstone::MemoryHooks Memory;
+	Memory.malloc_fn = &CsMalloc;
+	Memory.realloc_fn = &CsRealloc;
+	Memory.free_fn = &CsFree;
 
+	cornerstone::ThreadHooks Threads;
+	Threads.start_fn = &CsStartThread;
+	Threads.join_fn = &CsJoinThread;
+
+	cornerstone::InitParams Params;
+	Params.worker_count = 2;
+	Params.memory = &Memory;
+	Params.threads = &Threads;
+
+	const cornerstone::Result Result = cornerstone::Initialize(Params);
+	if (Result != cornerstone::Result::kOk)
+	{
+		UE_LOG(LogCornerStone, Error, TEXT("CornerStone init failed: %s"),
+			UTF8_TO_TCHAR(cornerstone::ResultToString(Result)));
+		return;
+	}
+
+	// The core ticker keeps running while no world ticks (map travel,
+	// menus), so callbacks still arrive. Only a blocking load pauses it.
+	TickHandle = FTSTicker::GetCoreTicker().AddTicker(
+		FTickerDelegate::CreateRaw(this, &FCornerStoneUEModule::Tick));
+	bRunning = true;
 }
 
 void FCornerStoneUEModule::ShutdownModule()
 {
-	Shutdown();
+	if (TickHandle.IsValid())
+	{
+		FTSTicker::GetCoreTicker().RemoveTicker(TickHandle);
+		TickHandle.Reset();
+	}
+	if (bRunning)
+	{
+		bRunning = false;
+		cornerstone::Shutdown();  // joins workers, drops undelivered callbacks
+	}
+	PendingTasks.Empty();
 }
 
-bool FCornerStoneUEModule::Init(std::size_t threads) {
-  if (inited_.load()) return true;
-
-  cornerstone::memory::MemoryAllocator mem_alloc;
-  mem_alloc.malloc_fn = &CSUEMalloc;
-  mem_alloc.realloc_fn = &CSUERealloc;
-  mem_alloc.free_fn = &CSUEFree;
-
-  cornerstone::thread::ThreadAllocator th_alloc;
-  th_alloc.create_fn = &UECreate;
-  th_alloc.run_fn = &UERun;
-  th_alloc.cancel_fn = &UECancel;
-  th_alloc.join_fn = &UEJoin;
-  th_alloc.destroy_fn = &UEDestroy;
-
-  if (!sdk_.Init(threads, &mem_alloc, &th_alloc))
-    return false;
-
-  inited_.store(true);
-  return true;
+bool FCornerStoneUEModule::Tick(float DeltaTime)
+{
+	cornerstone::RunCallbacks();
+	return true;
 }
 
-void FCornerStoneUEModule::Shutdown() {
-  if (!inited_.load()) return;
-  sdk_.Shutdown();
-  inited_.store(false);
+uint64 FCornerStoneUEModule::Download(const FString& Url, const FString& SavePath,
+	FOnProgress OnProgress, FOnComplete OnComplete)
+{
+	check(IsInGameThread());
+	if (!bRunning)
+	{
+		return 0;
+	}
+
+	const FString FullPath = FPaths::ConvertRelativePathToFull(SavePath);
+	IFileManager::Get().MakeDirectory(*FPaths::GetPath(FullPath), /*Tree=*/true);
+
+	// Layer1 takes UTF-8 and copies it before returning, so the converted
+	// temporaries only have to live for this call.
+	cornerstone::TaskId TaskId = cornerstone::kInvalidTaskId;
+	const cornerstone::Result Result = cornerstone::RequestDownload(
+		TCHAR_TO_UTF8(*Url), TCHAR_TO_UTF8(*FullPath),
+		&FCornerStoneCallbacks::Progress, &FCornerStoneCallbacks::Complete,
+		this, &TaskId);
+	if (Result != cornerstone::Result::kOk)
+	{
+		UE_LOG(LogCornerStone, Warning, TEXT("Download rejected (%s): %s"),
+			UTF8_TO_TCHAR(cornerstone::ResultToString(Result)), *Url);
+		return 0;
+	}
+
+	// Safe to register after the call: callbacks only arrive in Tick().
+	PendingTasks.Add(TaskId, FPendingTask{ MoveTemp(OnProgress), MoveTemp(OnComplete) });
+	return TaskId;
 }
 
-cornerstone::TaskId FCornerStoneUEModule::Request(TFunction<void()> fn) {
-  if (!inited_.load()) return 0;
-  return sdk_.Request([g = MoveTemp(fn)]() { g(); });
+bool FCornerStoneUEModule::Cancel(uint64 TaskId)
+{
+	return bRunning && cornerstone::Cancel(TaskId) == cornerstone::Result::kOk;
 }
 
-bool FCornerStoneUEModule::CancelById(cornerstone::TaskId id) {
-  if (!inited_.load()) return false;
-  return sdk_.CancelById(id);
+void FCornerStoneUEModule::CancelAll()
+{
+	if (bRunning)
+	{
+		cornerstone::CancelAll();
+	}
 }
 
-void FCornerStoneUEModule::CancelAll() {
-  if (!inited_.load()) return;
-  sdk_.CancelAll();
+void FCornerStoneUEModule::HandleProgress(uint64 TaskId, float Progress)
+{
+	const FPendingTask* Task = PendingTasks.Find(TaskId);
+	if (!Task || !Task->OnProgress)
+	{
+		return;
+	}
+	// Copy first: the callback may start another download, and growing the
+	// map would move the function object out from under its own call.
+	const FOnProgress Callback = Task->OnProgress;
+	Callback(TaskId, Progress);
 }
 
-bool FCornerStoneUEModule::IsRunning() const noexcept {
-  return sdk_.IsRunning();
+void FCornerStoneUEModule::HandleComplete(uint64 TaskId, ECornerStoneResult Result)
+{
+	FPendingTask Task;
+	if (!PendingTasks.RemoveAndCopyValue(TaskId, Task))
+	{
+		return;
+	}
+	if (Task.OnComplete)
+	{
+		Task.OnComplete(TaskId, Result);
+	}
 }
 
-#undef LOCTEXT_NAMESPACE
-	
 IMPLEMENT_MODULE(FCornerStoneUEModule, CornerStoneUE)

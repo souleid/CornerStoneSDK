@@ -9,17 +9,10 @@ UE_CORE = os.path.join(
     REPO_ROOT, "unreal", "CornerStoneUE", "Source", "ThirdParty", "CornerStoneCore"
 )
 
-# Copy-only list (relative to src/)
+# Copy-only list (relative to src/). Layer2 sees only the Layer1 public
+# header; everything else in src/ stays inside the static library.
 HEADER_FILES = [
     "cornerstonesdkcore.h",
-    "memory/csmemory_api.h",
-    "memory/csmemoryallocator.h",
-    "memory/csnewdelete.h",
-    "memory/memoryutils.h",
-    "thread/csthread_api.h",
-    "thread/csthreadallocator.h",
-    "thread/managedthreadpool.h",
-    "thread/managedthreadpool_impl.h",
 ]
 
 # Input → actual folder name mapping
@@ -69,14 +62,20 @@ def copy_headers_from_src():
         print(f"Copied {src_file} -> {dst_file}")
 
 def copy_lib(platform: str):
-    """Copy static libs from build/<mapped>/lib -> UE Lib/<mapped>."""
+    """Copy static libs from build/<mapped>/lib -> UE Lib/<mapped>.
+
+    Win64 also accepts the root CMakeLists.txt output (build/Release).
+    """
     mapped_folder = PLATFORM_MAP.get(platform, platform)
-    build_lib_dir = os.path.join(REPO_ROOT, "build", mapped_folder, "lib")
+    candidates = [os.path.join(REPO_ROOT, "build", mapped_folder, "lib")]
+    if platform == "Win64":
+        candidates.append(os.path.join(REPO_ROOT, "build", "Release"))
+    build_lib_dir = next((d for d in candidates if os.path.isdir(d)), None)
     dst_lib_dir = os.path.join(UE_CORE, "Lib", mapped_folder)
     os.makedirs(dst_lib_dir, exist_ok=True)
 
-    if not os.path.isdir(build_lib_dir):
-        print(f"[WARN] build lib dir not found: {build_lib_dir}")
+    if build_lib_dir is None:
+        print(f"[WARN] build lib dir not found: {candidates}")
         return
 
     # Choose extensions for the *input* platform key

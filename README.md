@@ -1,115 +1,145 @@
 # CornerStoneSDK
 
-> Cross-engine, multi-platform plugin framework — one pure C++14 core,
-> injectable memory/thread allocators, thin bindings for Unreal & Unity.
+> A two-layer SDK skeleton for game engines: an engine-agnostic C++ core
+> (Layer1) and thin engine wrappers (Layer2) for Unreal and Unity.
 
 ![C++14](https://img.shields.io/badge/C%2B%2B-14-00599C?logo=cplusplus&logoColor=white)
 ![Unreal](https://img.shields.io/badge/Unreal_Engine-5-0E1128?logo=unrealengine&logoColor=white)
 ![Unity](https://img.shields.io/badge/Unity-6-000000?logo=unity&logoColor=white)
-![Platforms](https://img.shields.io/badge/Win64_·_macOS_·_Android_·_iOS-444444)
+![Platforms](https://img.shields.io/badge/Win64%2C_macOS%2C_Android%2C_iOS-444444)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
 ## Why
 
-Shipping a platform SDK into live game engines taught me two hard lessons:
+Shipping a platform SDK into live game engines taught me two things.
 
-1. **Every plugin project starts by rebuilding the same scaffolding** —
-   threading, memory management, engine bindings, build scripts. Again and again.
-2. **An SDK that allocates with `std::malloc` inside an engine that uses its own
-   allocator is a crash waiting to happen.** I debugged exactly this in production:
-   memory handed across the boundary between Unreal's binned malloc and the C++
-   standard allocator, ending in fragmentation and crashes.
+1. **Memory has to stay on one heap.** An SDK that allocates with the C++
+   standard allocator inside an engine that has its own allocator, and lets
+   the other side free that memory, is a crash waiting to happen. I debugged
+   exactly this in production: a `std::string` handed across the boundary
+   between Unreal's binned malloc and the standard allocator crashed only
+   once it outgrew the small-string buffer.
+2. **A raw C++ core with per-call callbacks is not enough on its own.** When
+   every game team integrates the core directly, every team has to know which
+   thread a callback runs on and how long its objects live. The result is
+   engine objects touched from worker threads, callbacks into destroyed
+   objects, and support tickets.
 
-CornerStoneSDK is my answer to both: an engine-agnostic C++ core whose memory and
-threading are **injected by the host**, plus thin per-engine bindings — so the same
-core runs identically inside Unreal, Unity, or a bare console app.
+CornerStoneSDK puts each concern in its own layer:
+
+- **Layer1** fixes the boundary rules in one place: host-injected memory and
+  threads, a callback queue that the host pumps on a thread it chooses,
+  UTF-8 strings copied on entry, and no STL types or exceptions across the
+  boundary.
+- **Layer2** turns those rules into engine idioms, so game code never has to
+  know them: the Unreal module pumps on the game thread and exposes Blueprint
+  nodes, and the Unity component pumps from `Update()`.
 
 ## Architecture
 
-Four layers, strictly separated — the core never includes an engine header:
-
 ```
-┌───────────────────────────────────────────────────────────┐
-│  Interface   Blueprint nodes (UE) · C# methods (Unity)    │
-├───────────────────────────────────────────────────────────┤
-│  Bridge      UObject wrapper · P/Invoke · marshalling     │
-├───────────────────────────────────────────────────────────┤
-│  Feature     download task · (OAuth, parser — planned)    │
-├───────────────────────────────────────────────────────────┤
-│  Core        adaptive memory allocator · thread pool      │
-└───────────────────────────────────────────────────────────┘
+Game code     Blueprint "Download File" node    C# CornerstoneComponent.Download
+                          |                                  |
+Layer2        Unreal: FCornerStoneUEModule      Unity: CornerstoneComponent
+              FMemory + FRunnableThread hooks   C ABI (cornerstone_c_api)
+              FTSTicker -> RunCallbacks()       Update() -> CSRunCallbacks()
+                          |                                  |
+Layer1        src/cornerstonesdkcore.h  (one header + one static library)
+              Initialize  RequestDownload  RequestWork  Cancel  RunCallbacks
+              task registry, callback queue, thread pool, libcurl download
 ```
 
-### Adaptive memory allocator (injection)
+### Layer1 contract (`src/cornerstonesdkcore.h`)
 
-The host passes its `malloc / realloc / free` at `Init()`. Every allocation the SDK
-makes flows through the engine's allocator — no allocator mismatch across the DLL
-boundary, and the SDK shows up in engine-level memory profiling.
+| Rule | How |
+|------|-----|
+| Callbacks never run on SDK worker threads | Workers queue results. The host calls `RunCallbacks()` on the thread it chooses. |
+| Exactly one completion per accepted request | A task cancelled while queued completes with `kCancelled`. `Shutdown()` discards what was not pumped yet. |
+| Memory stays on the host heap | `MemoryHooks` are fixed by the first `Initialize()`. SDK containers use an STL allocator routed through them. |
+| Threads belong to the host | `ThreadHooks` create the workers (`FRunnableThread` in Unreal). |
+| Nothing owned crosses the boundary | UTF-8 `const char*` in, copied before the call returns. Callback pointers are valid only during the call. |
+| A fast download cannot flood the host | Progress is coalesced to the latest value per task per pump, in 1% steps. |
 
 ```cpp
-cornerstone::memory::MemoryAllocator host_alloc;
-host_alloc.malloc_fn  = &EngineMalloc;   // e.g. FMemory::Malloc
-host_alloc.realloc_fn = &EngineRealloc;
-host_alloc.free_fn    = &EngineFree;
+cornerstone::MemoryHooks memory{ &EngineMalloc, &EngineRealloc, &EngineFree };
+cornerstone::InitParams params;
+params.memory = &memory;
+cornerstone::Initialize(params);
 
-cornerstone::CornerstoneSdkCore sdk;
-sdk.Init(/*num_threads=*/4, &host_alloc);
+cornerstone::TaskId id;
+cornerstone::RequestDownload(url, path, &OnProgress, &OnComplete, user, &id);
+
+// Every frame, on the game thread:
+cornerstone::RunCallbacks();
 ```
 
-### Managed thread pool
+### Layer2: Unreal (`unreal/CornerStoneUE`)
 
-Producer-consumer task queue with cancellation and result callbacks —
-heavy work (large downloads, async requests) never hitches the main thread.
+- Module startup injects `FMemory` and `FRunnableThread`, then pumps Layer1
+  from `FTSTicker`. That runs on the game thread and keeps ticking while no
+  world ticks (map travel, menus).
+- Layer1 is a private dependency. Game modules include `CornerStoneUE.h`
+  and never see Layer1 types or worker threads.
+- `FCornerStoneUEModule::Download(Url, Path, OnProgress, OnComplete)` takes
+  `TFunction` callbacks that run on the game thread. Requests are looked up
+  by id, so the SDK never holds a pointer to an engine object.
+- Blueprint: a `Download File` async node with OnProgress, OnSuccess and
+  OnFailure pins. It reaches itself through a `TWeakObjectPtr`, task ids are
+  `int64` (Blueprint has no `uint64`), and results are a `uint8` `UENUM`.
+- libcurl comes from the engine, so the link does not see two copies.
 
-```cpp
-auto task = cornerstone::util::MakeUnique<cornerstone::TaskDownload>(
-    task_id, url, target_path, &OnProgress);
-sdk.RequestTask(std::move(task), &OnResult);   // runs on the pool
-sdk.CancelById(id);                            // cancels the task if still queued
-```
+### Layer2: Unity (`unity/`)
 
-> Cancellation is queue-level: a task that has already been picked up by a
-> worker runs to completion. Cooperative cancellation for running tasks is on
-> the roadmap.
-
-▶ **Run it yourself:** [`samples/console_download`](samples/console_download/) —
-downloads with live progress, cancellation, and a counting host allocator that
-shows SDK-owned allocations routed through the injected functions.
-
-> Scope note: objects the SDK owns explicitly (`CSNew` / `CSDelete`) go through
-> the injected allocator. Internal STL containers, `std::string`, and libcurl's
-> own allocations still use global `operator new` / `malloc`.
+- `cornerstone_c_api.*` is the C ABI over Layer1 for P/Invoke.
+- `CornerstoneComponent` initializes in `Awake()`, pumps in `Update()` and
+  shuts down in `OnDestroy()`. Native callbacks are static
+  `[MonoPInvokeCallback]` methods (IL2CPP) that look requests up by id.
+- Strings go over as UTF-8 bytes, because the default marshaling uses the
+  ANSI code page on Windows and breaks non-ASCII paths.
 
 ## Building
 
 | Target | How |
 |--------|-----|
-| Windows (console/lib) | `v143/CornerStoneSDK.sln` (VS2022) |
+| Windows: Layer1 lib, tests, Unity DLL | `cmake -S . -B build -A x64` then `cmake --build build --config Release` |
+| Unreal plugin | Build Layer1 (above), run `python tools/copy_headers_and_libs.py Win64`, then copy `unreal/CornerStoneUE` into a project's `Plugins/` |
+| Unity | Put `build/Release/CornerStoneSDK.dll` and `unity/CornerStoneSDK/Runtime/*.cs` in a project and add `CornerstoneComponent` to a scene |
 | Android (.a / Unity .so) | `android/build_android.py` (CMake/NDK) |
 | iOS | `ios/CornerStoneSDK.xcodeproj` |
-| Unreal plugin | `unreal/CornerStoneUE` (`.uplugin`, prebuilt libs linked via ThirdParty module) |
-| Unity | `unity/CornerStoneSDK` (C# runtime + native bindings) |
+| Visual Studio | `v143/CornerStoneSDK.sln` (runs cpplint before each build) |
 
-Dependencies: libcurl (bundled under `external/`). Style: Google C++ (`cpplint`).
+Layer1 links libcurl 8.x from `external/libcurl` on Windows and uses the
+system libcurl elsewhere. **The Windows libcurl files are not in this
+repository.** Before building, put the headers in `external/libcurl/include`
+and `libcurl.lib`, `libssl.lib`, `libcrypto.lib`, `nghttp2.lib` and
+`zlibstatic.lib` in `external/libcurl/lib/Win64/Release`. Windows libs are built with `/MD` to match the
+Unreal CRT. Style: Google C++ (`cpplint`).
+
+### Tests
+
+| Binary | Checks |
+|--------|--------|
+| `cs_smoke` (`src/main.cpp`) | Offline: callbacks only inside `RunCallbacks()`, exactly-once completion, cancelling queued and running tasks, nested pumps, `Shutdown()` dropping undelivered callbacks, hooks fixed per process, host allocator in use |
+| `cs_console_download` (`samples/console_download`) | Real HTTPS downloads with progress and cancellation, pumped from a main loop |
 
 ## Status / Roadmap
 
-- [x] Core — allocator injection, managed thread pool, task manager
-- [x] Async download task (libcurl) with progress reporting
-- [x] Unreal 5 plugin & Unity 6 native binding — verified on Win64 · macOS · Android · iOS
-- [ ] Cooperative cancellation for running tasks — `Task::Cancel()` exists but is
-      not yet wired to the task registry; only queued tasks can be cancelled today
-- [ ] Alignment honoured in the default allocator — the `align` argument is
-      passed through the API but dropped by the default `malloc` backend
-- [ ] Exception-free core — `CSNew` throws `std::bad_alloc`, which does not fit
-      engines built without exceptions
-- [ ] OAuth task (iOS/Android)
-- [ ] Allocator micro-benchmark (vs default malloc)
-- [ ] CI (GitHub Actions: build + cpplint) & packaged releases (`.uplugin` / `.unitypackage`)
+- [x] Layer1: namespace API, callback pump, task registry, host memory and thread hooks
+- [x] Download task: TLS verification on (OS certificate store on Windows), HTTP errors fail, partial files removed, UTF-8 paths on Windows
+- [x] Cancellation of queued tasks and of running downloads
+- [x] Unity Layer2, verified on Windows against the native DLL with a stub `UnityEngine` harness
+- [x] Unreal Layer2 builds and links on UE 5.6 Win64 (Editor and Game targets)
+- [ ] Unreal Layer2: run the Download File node in an editor session (only compiled so far)
+- [ ] Rebuild the Android and iOS prebuilt libs for the new Layer1 API
+- [ ] `v143` Release configurations: define `CURL_STATICLIB` and link the curl libs (only Debug links today)
+- [ ] Alignment in the default allocator (std `malloc` ignores `align`)
+- [ ] libcurl's own allocations still use its default allocator (`curl_global_init_mem` would conflict with the engine's libcurl)
+- [ ] CA bundle for mobile (OpenSSL on Android needs a PEM file via `InitParams::ca_bundle_path`)
+- [ ] CI: GitHub Actions running the CMake build, `cs_smoke` and cpplint
 
 ## Author
 
-**Eunil Park (박은일)** — Game Client & SDK Engineer (C++, 12 yrs)
-[Portfolio](https://souleid.github.io) · [LinkedIn](https://www.linkedin.com/in/eunil-park-kor) · souleid@gmail.com
+**Eunil Park (박은일)**, Game Client & SDK Engineer (C++, 13 yrs)
+[Portfolio](https://souleid.github.io) | [LinkedIn](https://www.linkedin.com/in/eunil-park-kor) | souleid@gmail.com
 
 Licensed under the [MIT License](LICENSE).

@@ -5,29 +5,26 @@
 #include <atomic>
 #include <cstdint>
 
-namespace cornerstone {
-enum class TaskResultCode : int {
-    kSuccess = 0,
-    kCancelled = 1,
-    kGenericError = 100,
-    kFileError = 101,
-    kNetworkError = 102,
-};
+#include "src/cornerstonesdkcore.h"
 
+namespace cornerstone {
+
+// A unit of work that runs on a pool worker. Cancel() is cooperative: Run()
+// should check IsCancelled() at safe points and return Result::kCancelled.
 class Task {
  public:
-  explicit Task(uint64_t task_id) : task_id_(task_id) {}
+  explicit Task(TaskId task_id) : task_id_(task_id) {}
   virtual ~Task() = default;
 
-  virtual int Run() = 0;
+  virtual Result Run() = 0;
 
-  virtual uint64_t GetTaskId() const { return task_id_; }
+  TaskId GetTaskId() const { return task_id_; }
 
-  virtual void Cancel() { is_cancelled_.store(true); }
-  virtual bool IsCancelled() const { return is_cancelled_.load(); }
+  void Cancel() { is_cancelled_.store(true); }
+  bool IsCancelled() const { return is_cancelled_.load(); }
 
  protected:
-  uint64_t task_id_;
+  TaskId task_id_;
   std::atomic<bool> is_cancelled_{ false };
 };
 
