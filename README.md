@@ -112,8 +112,8 @@ Layer1 links libcurl 8.x from `external/libcurl` on Windows and uses the
 system libcurl elsewhere. **The Windows libcurl files are not in this
 repository.** Before building, put the headers in `external/libcurl/include`
 and `libcurl.lib`, `libssl.lib`, `libcrypto.lib`, `nghttp2.lib` and
-`zlibstatic.lib` in `external/libcurl/lib/Win64/Release`. Windows libs are built with `/MD` to match the
-Unreal CRT. Style: Google C++ (`cpplint`).
+`zlibstatic.lib` in `external/libcurl/lib/Win64/Release`. Windows libs are
+built with `/MD` to match the Unreal CRT. Style: Google C++ (`cpplint`).
 
 ### Tests
 
@@ -122,20 +122,28 @@ Unreal CRT. Style: Google C++ (`cpplint`).
 | `cs_smoke` (`src/main.cpp`) | Offline: callbacks only inside `RunCallbacks()`, exactly-once completion, cancelling queued and running tasks, nested pumps, `Shutdown()` dropping undelivered callbacks, hooks fixed per process, host allocator in use |
 | `cs_console_download` (`samples/console_download`) | Real HTTPS downloads with progress and cancellation, pumped from a main loop |
 
-## Status / Roadmap
+## Status
 
-- [x] Layer1: namespace API, callback pump, task registry, host memory and thread hooks
-- [x] Download task: TLS verification on (OS certificate store on Windows), HTTP errors fail, partial files removed, UTF-8 paths on Windows
-- [x] Cancellation of queued tasks and of running downloads
-- [x] Unity Layer2, verified on Windows against the native DLL with a stub `UnityEngine` harness
-- [x] Unreal Layer2 builds and links on UE 5.6 Win64 (Editor and Game targets)
-- [ ] Unreal Layer2: run the Download File node in an editor session (only compiled so far)
-- [ ] Rebuild the Android and iOS prebuilt libs for the new Layer1 API
-- [ ] `v143` Release configurations: define `CURL_STATICLIB` and link the curl libs (only Debug links today)
-- [ ] Alignment in the default allocator (std `malloc` ignores `align`)
-- [ ] libcurl's own allocations still use its default allocator (`curl_global_init_mem` would conflict with the engine's libcurl)
-- [ ] CA bundle for mobile (OpenSSL on Android needs a PEM file via `InitParams::ca_bundle_path`)
-- [ ] CI: GitHub Actions running the CMake build, `cs_smoke` and cpplint
+This is a sample that shows the two-layer structure. No further features are
+planned.
+
+### What works
+
+- Layer1: namespace API, callback pump, task registry, host memory and thread hooks
+- Download task: TLS verification on (OS certificate store on Windows), HTTP errors fail, partial files removed, UTF-8 paths on Windows
+- Cancellation of queued tasks and of running downloads
+- Unity Layer2, verified on Windows against the native DLL with a stub `UnityEngine` harness
+- Unreal Layer2 builds and links on UE 5.6 Win64 (Editor and Game targets)
+
+### Known limits
+
+- The Unreal `Download File` node compiles, but it has not been run in an editor session.
+- The prebuilt Android libs predate the current Layer1 API, so Android and iOS need a rebuild before use.
+- OpenSSL on Android needs a PEM file through `InitParams::ca_bundle_path`.
+- `v143/CornerStoneSDK.sln` links only in Debug. Use the CMake build for Release.
+- The default allocator is std `malloc` and ignores `align`.
+- libcurl's own allocations use its default allocator (`curl_global_init_mem` would conflict with the engine's libcurl).
+- There is no CI. The tests are run locally.
 
 ## Author
 

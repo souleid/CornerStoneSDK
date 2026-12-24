@@ -15,7 +15,3 @@ build/Release/cs_console_download.exe
 ```
 
 Requires libcurl under `external/libcurl` (see the root README).
-
-## Roadmap
-- `unity/` sample scene: a download through `CornerstoneComponent` (C#)
-- `unreal/` sample: the `Download File` Blueprint node
